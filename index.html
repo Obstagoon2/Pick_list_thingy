@@ -647,24 +647,71 @@ function detailCarouselStep(dir) { if(!detailCarouselPhotos.length)return; detai
 function goToDetailSlide(i) { detailCarouselIndex=i; renderDetailCarousel(); }
 
 // ── Statbotics ─────────────────────────────────
+var STAT_API = 'https://api-statbotics.popcornpenguins.com/v3';
+
+function statNum(v) {
+  if (v == null || v === '') return '';
+  var n = typeof v === 'number' ? v : parseFloat(v);
+  return isFinite(n) ? +n.toFixed(1) : '';
+}
+function statRaw(v) {
+  if (v == null || v === '') return '';
+  var n = typeof v === 'number' ? v : parseFloat(v);
+  return isFinite(n) ? n : '';
+}
+// Maps one /team_events row to the existing teams[num].statbotics structure
+function mapStatRow(s) {
+  var e = (s && s.epa) || {}, b = e.breakdown || {};
+  var q = (s && s.record && s.record.qual) || {};
+  var wr = statRaw(q.winrate);
+  return {
+    epa: statNum(e.total_points),
+    auto_epa: statNum(b.auto_points),
+    teleop_epa: statNum(b.teleop_points),
+    endgame_epa: statNum(b.endgame_points),
+    rank: statRaw(q.rank),
+    wins: statRaw(q.wins),
+    losses: statRaw(q.losses),
+    rps: statRaw(q.rps),
+    winrate: wr === '' ? '' : +(wr * 100).toFixed(1)
+  };
+}
+// One event-wide request (paginated if the event exceeds the limit). Resolves to an array of rows.
+function fetchStatEvent(code) {
+  var limit = 1000, maxPages = 20, all = [], firstSeen = null;
+  function page(n) {
+    var url = STAT_API + '/team_events?event=' + encodeURIComponent(code) + '&limit=' + limit + (n > 0 ? '&offset=' + (n * limit) : '');
+    return fetch(url, {headers: {accept: 'application/json'}}).then(function(r) {
+      if (r.status === 404) throw new Error('Event "' + code + '" was not found on Statbotics');
+      if (!r.ok) throw new Error('Statbotics returned HTTP ' + r.status);
+      return r.json();
+    }).then(function(list) {
+      if (!Array.isArray(list)) throw new Error('Unexpected Statbotics response format');
+      if (list.length) {
+        var key = JSON.stringify(list[0].team);
+        if (n > 0 && key === firstSeen) return all; // server ignored offset; stop to avoid looping
+        if (n === 0) firstSeen = key;
+        all = all.concat(list);
+      }
+      if (list.length >= limit && n + 1 < maxPages) return page(n + 1);
+      return all;
+    });
+  }
+  return page(0).then(function(rows) {
+    if (!rows.length) throw new Error('No teams found on Statbotics for "' + code + '" (check the event code)');
+    return rows;
+  });
+}
+
 function fetchStatbotics() {
   var code=document.getElementById('event-code').value.trim().toLowerCase();
   if(!code){setStatus('Enter an event code','error');return;}
   var btn=document.getElementById('fetch-stat-btn');
   btn.innerHTML='<span class="spinner"></span>Fetching...'; btn.disabled=true;
   lastEventCode=code; setStatus('Fetching from Statbotics...');
-  fetch('https://api.statbotics.io/v3/team_events?event='+code+'&limit=100',{headers:{accept:'application/json'}})
-  .then(function(r){if(!r.ok)throw new Error('Statbotics '+r.status);return r.json();})
-  .then(function(list){
-    if(!list.length) throw new Error('No teams found');
-    setStatus('Got '+list.length+' teams, fetching full stats...');
-    return Promise.all(list.map(function(s){
-      return fetch('https://api.statbotics.io/v3/team_event/'+s.team+'/'+code,{headers:{accept:'application/json'}})
-        .then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});
-    }));
-  })
-  .then(function(details){pendingStatData={details:details};openStatModal();})
-  .catch(function(e){setStatus('Fetch failed: '+e.message,'error');})
+  fetchStatEvent(code)
+  .then(function(rows){pendingStatData={rows:rows};openStatModal();})
+  .catch(function(e){setStatus('Statbotics fetch failed: '+e.message,'error');})
   .finally(function(){btn.innerHTML='Fetch Statbotics';btn.disabled=false;});
 }
 function openStatModal(){
@@ -683,27 +730,20 @@ function confirmStatModal(){
     if(!criteria.find(function(c){return c.id===f[0];}))
       criteria.push({id:f[0],name:f[1],weight:rankIds.has(f[0])?1:0,source:'statbotics',editable:false,isText:false});
   });
-  var loaded=0;
-  pendingStatData.details.forEach(function(s){
+  var loaded=0, missing=0;
+  pendingStatData.rows.forEach(function(s){
     if(!s) return;
-    var num=s.team;
+    var num=parseTeamNum(s.team);
+    if(num==null) return;
     if(!teams[num]) teams[num]={num:num,name:s.team_name||'Team '+num,notes:{},scores:{},textScores:{},dnp:false,statbotics:{},tba:{}};
     else if(s.team_name) teams[num].name=s.team_name;
-    var b=(s.epa&&s.epa.breakdown)||{};
-    teams[num].statbotics={
-      epa:s.epa&&s.epa.total_points&&s.epa.total_points.mean!=null?+s.epa.total_points.mean.toFixed(1):'',
-      auto_epa:b.auto_points!=null?+b.auto_points.toFixed(1):'',
-      teleop_epa:b.teleop_points!=null?+b.teleop_points.toFixed(1):'',
-      endgame_epa:b.endgame_points!=null?+b.endgame_points.toFixed(1):'',
-      rank:s.record&&s.record.qual?s.record.qual.rank:'',
-      wins:s.record&&s.record.qual?s.record.qual.wins:'',
-      losses:s.record&&s.record.qual?s.record.qual.losses:'',
-      rps:s.record&&s.record.qual?s.record.qual.rps:'',
-      winrate:s.record&&s.record.qual&&s.record.qual.winrate!=null?+(s.record.qual.winrate*100).toFixed(1):''
-    };
+    teams[num].statbotics=mapStatRow(s);
+    if(teams[num].statbotics.epa==='') missing++;
     loaded++;
   });
-  renderAll(); setStatus('Loaded '+loaded+' teams from Statbotics','success'); scheduleSave(); pendingStatData=null;
+  renderAll();
+  setStatus('Loaded '+loaded+' teams from Statbotics'+(missing?' ('+missing+' with no EPA data)':''),'success');
+  scheduleSave(); pendingStatData=null;
 }
 
 // ── TBA ────────────────────────────────────────
@@ -761,26 +801,18 @@ function refreshData() {
   var code=lastEventCode||document.getElementById('event-code').value.trim().toLowerCase();
   if(!code){setStatus('No event code to refresh','error');return;}
   setStatus('Refreshing...');
-  var statP=fetch('https://api.statbotics.io/v3/team_events?event='+code+'&limit=100',{headers:{accept:'application/json'}})
-    .then(function(r){return r.ok?r.json():[];})
-    .then(function(list){
-      return Promise.all((list||[]).map(function(s){
-        return fetch('https://api.statbotics.io/v3/team_event/'+s.team+'/'+code,{headers:{accept:'application/json'}})
-          .then(function(r){return r.ok?r.json():null;}).catch(function(){return null;});
-      }));
-    })
-    .then(function(details){
-      (details||[]).forEach(function(s){
-        if(!s||!teams[s.team]) return;
-        var b=(s.epa&&s.epa.breakdown)||{};
-        teams[s.team].statbotics={epa:s.epa&&s.epa.total_points&&s.epa.total_points.mean!=null?+s.epa.total_points.mean.toFixed(1):'',auto_epa:b.auto_points!=null?+b.auto_points.toFixed(1):'',teleop_epa:b.teleop_points!=null?+b.teleop_points.toFixed(1):'',endgame_epa:b.endgame_points!=null?+b.endgame_points.toFixed(1):'',rank:s.record&&s.record.qual?s.record.qual.rank:'',wins:s.record&&s.record.qual?s.record.qual.wins:'',losses:s.record&&s.record.qual?s.record.qual.losses:'',rps:s.record&&s.record.qual?s.record.qual.rps:'',winrate:s.record&&s.record.qual&&s.record.qual.winrate!=null?+(s.record.qual.winrate*100).toFixed(1):''};
-      });
-    }).catch(function(){});
+  var statP=fetchStatEvent(code).then(function(rows){
+    var updated=0;
+    rows.forEach(function(s){
+      var num=s&&parseTeamNum(s.team);
+      if(num==null||!teams[num]) return;
+      teams[num].statbotics=mapStatRow(s); updated++;
+    });
+    return {ok:true,msg:'Statbotics ('+updated+' teams)'};
+  }).catch(function(e){return {ok:false,msg:'Statbotics: '+e.message};});
   var h={'X-TBA-Auth-Key':TBA_KEY};
-  var tbaP=Promise.all([
-    fetch('https://www.thebluealliance.com/api/v3/event/'+code+'/rankings',{headers:h}).then(function(r){return r.ok?r.json():{};}).catch(function(){return {};}),
-    fetch('https://www.thebluealliance.com/api/v3/event/'+code+'/oprs',{headers:h}).then(function(r){return r.ok?r.json():{};}).catch(function(){return {};})
-  ]).then(function(res){
+  var tbaGet=function(path){return fetch('https://www.thebluealliance.com/api/v3/event/'+code+path,{headers:h}).then(function(r){if(!r.ok)throw new Error('HTTP '+r.status+' on '+path);return r.json();});};
+  var tbaP=Promise.all([tbaGet('/rankings'),tbaGet('/oprs')]).then(function(res){
     var rankMap={};
     (res[0].rankings||[]).forEach(function(r){rankMap[r.team_key]={rank:r.rank,wins:r.record?r.record.wins:'',losses:r.record?r.record.losses:'',ties:r.record?r.record.ties:'',rp:r.extra_stats?r.extra_stats[0]:''};});
     var oprMap=res[1].oprs||{},dprMap=res[1].dprs||{},ccwmMap=res[1].ccwms||{};
@@ -796,8 +828,15 @@ function refreshData() {
       if(r.ties!=null) t.tba.tba_ties=r.ties;
       if(r.rp!=null) t.tba.tba_rp=r.rp;
     });
-  }).catch(function(){});
-  Promise.all([statP,tbaP]).then(function(){renderAll();setStatus('Refreshed','success');scheduleSave();}).catch(function(){setStatus('Refresh failed','error');});
+    return {ok:true,msg:'TBA'};
+  }).catch(function(e){return {ok:false,msg:'TBA: '+e.message};});
+  Promise.all([statP,tbaP]).then(function(res){
+    var okList=res.filter(function(x){return x.ok;}).map(function(x){return x.msg;});
+    var failList=res.filter(function(x){return !x.ok;}).map(function(x){return x.msg;});
+    if(okList.length){renderAll();scheduleSave();}
+    if(!failList.length) setStatus('Refreshed '+okList.join(' + '),'success');
+    else setStatus('Refresh incomplete — failed: '+failList.join('; ')+(okList.length?' (updated: '+okList.join(', ')+')':''),'error');
+  });
 }
 function startAutoRefresh() {
   if(autoRefreshTimer) clearInterval(autoRefreshTimer);
